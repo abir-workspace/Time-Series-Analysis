@@ -1,9 +1,10 @@
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
-from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 
 
 st.set_page_config(
@@ -15,11 +16,14 @@ st.set_page_config(
 DATA_PATH = Path(__file__).parent / "airline-passengers.csv"
 
 
-@st.cache_resource
+@st.cache_data
 def fit_forecast(values: tuple[float, ...], first_month: str, horizon: int):
     dates = pd.date_range(start=first_month, periods=len(values), freq="MS")
     series = pd.Series(values, index=dates, name="Passengers")
-    fitted_model = ARIMA(series, order=(2, 1, 2)).fit()
+    fitted_model = SARIMAX(
+        np.log(series), order=(0, 1, 1), seasonal_order=(0, 1, 1, 12)
+    ).fit(disp=False, maxiter=500)
+    converged = bool(fitted_model.mle_retvals["converged"])
     forecast_result = fitted_model.get_forecast(steps=horizon)
 
     future_dates = pd.date_range(
@@ -28,13 +32,13 @@ def fit_forecast(values: tuple[float, ...], first_month: str, horizon: int):
         freq="MS",
     )
     forecast = pd.Series(
-        forecast_result.predicted_mean.to_numpy(),
+        np.exp(forecast_result.predicted_mean.to_numpy()),
         index=future_dates,
         name="Forecast",
     )
-    interval = forecast_result.conf_int()
+    interval = np.exp(forecast_result.conf_int())
     interval.index = future_dates
-    return series, forecast, interval
+    return series, forecast, interval, converged
 
 
 def prepare_data(frame: pd.DataFrame) -> pd.Series:
@@ -52,17 +56,19 @@ def prepare_data(frame: pd.DataFrame) -> pd.Series:
         raise ValueError("The CSV does not contain valid observations.")
     if frame["Month"].duplicated().any():
         raise ValueError("There must be only one observation per month.")
-    if len(frame) < 24:
-        raise ValueError("Please provide at least 24 consecutive monthly observations.")
+    if len(frame) < 36:
+        raise ValueError("Please provide at least 36 consecutive monthly observations.")
 
     series = frame.set_index("Month")["Passengers"].asfreq("MS")
     if series.isna().any():
         raise ValueError("The time series has missing months. Fill those months before forecasting.")
+    if not np.isfinite(series).all() or (series <= 0).any():
+        raise ValueError("Passenger values must be positive numbers.")
     return series
 
 
 st.title("Air Passenger Forecast")
-st.write("Explore monthly passenger totals and generate forecasts with ARIMA(2, 1, 2).")
+st.write("Explore monthly passenger totals and generate forecasts with a seasonal ARIMA model.")
 
 with st.sidebar:
     st.header("Forecast settings")
@@ -70,7 +76,7 @@ with st.sidebar:
     uploaded_file = st.file_uploader(
         "Use another monthly CSV (optional)",
         type="csv",
-        help="CSV columns must be named Month and Passengers.",
+        help="Columns: Month and Passengers (in thousands). At least 36 consecutive months.",
     )
 
 try:
@@ -80,7 +86,7 @@ try:
         source_data = pd.read_csv(DATA_PATH)
 
     observations = prepare_data(source_data)
-    history, forecast, confidence_interval = fit_forecast(
+    history, forecast, confidence_interval, converged = fit_forecast(
         tuple(float(value) for value in observations),
         observations.index[0].strftime("%Y-%m-%d"),
         horizon,
@@ -95,6 +101,9 @@ except Exception as error:
     st.error(f"The forecast could not be generated: {error}")
     st.stop()
 
+if not converged:
+    st.warning("The model did not converge on this data. Treat the forecast with caution.")
+
 metric_col, detail_col = st.columns(2)
 metric_col.metric("Latest observed value", f"{history.iloc[-1]:,.0f} thousand")
 detail_col.metric("Forecast period", f"{horizon} months")
@@ -108,7 +117,7 @@ axis.fill_between(
     confidence_interval.iloc[:, 1],
     color="#D95D39",
     alpha=0.18,
-    label="95% confidence interval",
+    label="95% prediction interval",
 )
 axis.axvline(history.index[-1], color="#65727A", linestyle=":", linewidth=1.2)
 axis.set_xlabel("Month")
@@ -130,6 +139,6 @@ st.download_button(
 )
 
 st.caption(
-    f"Model: ARIMA(2, 1, 2) · Trained on {len(history)} monthly observations "
+    f"Model: SARIMA(0,1,1)(0,1,1,12) on log values · Trained on {len(history)} monthly observations "
     f"from {history.index[0]:%b %Y} to {history.index[-1]:%b %Y}."
 )
